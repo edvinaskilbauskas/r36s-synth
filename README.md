@@ -4,15 +4,22 @@
 
 A wavetable synthesizer for the R36S handheld. Send it notes from your DAW, and record the sound from the headphone jack.
 
-![The oscillator page](docs/screen.png)
+![The first page: two pads, one for each stick, and the sound in the middle](docs/play.png)
 
-> **Early version.** It passes its tests on a PC and on ARM servers, but has not been measured on a real console yet.
+> **Early version.** It runs on a real console, but delay and voice count have not been measured there yet.
 
-- Two wavetable oscillators, each with up to 7 unison voices, a sub oscillator and noise
-- Low, band and high pass filters with drive, two envelopes, two LFOs
+- **Two thumbs, two pictures.** Cyan belongs to the left stick, orange to the right one. Push a stick and the picture follows
+- **Two wavetable oscillators** with up to 7 unison voices each, a sub oscillator and noise
+- **Connect anything**: any LFO, envelope, macro or velocity to any knob, each with a ring in its color
+- Low, band and high pass filters with drive, two envelopes, two LFOs, four macros
 - Up to 32 notes at once, calculated on three CPU cores
 - Knobs in your DAW work: see [MIDI controllers](#midi-controllers)
 - Updates itself: **Start > Look for updates**
+
+| | |
+| --- | --- |
+| ![Moving through a wavetable](docs/osc.png) | ![The filter over the live spectrum](docs/filter.png) |
+| ![An LFO and what it moves](docs/lfo.png) | ![Connecting a source to a knob](docs/connect.png) |
 
 ## Install
 
@@ -52,18 +59,25 @@ It finds the console by itself. Pick **R36S Synth** as the MIDI output in your D
 
 **As a USB MIDI device on your PC**, through a cable: planned. It needs a kernel module that has yet to be tested on the console.
 
-## Buttons
+## Controls
+
+**SELECT shows this on the console**, for the page you are on.
 
 | | |
 | --- | --- |
-| L1 / R1 | other page |
-| Up / Down, Left / Right | choose a setting, change it |
-| R2 / L2 held | change in small or large steps |
-| A | play a note |
-| X | reset the setting |
-| Y | presets |
+| Left stick, right stick | grab the cyan and the orange picture. Press the stick to reset it |
+| L1 / R1 | the part before or after, along the strip at the bottom |
+| Left / Right, Up / Down | choose a knob, turn it |
+| R2 | play. With R2 held: Up / Down for the octave, Left / Right for chords, A to keep it playing |
+| L2 held | everything moves in fine steps |
+| A | connect: what should move this knob? |
+| B | undo, and with L2 held redo |
+| X | reset the knob. On the first page: a surprise, a relative of this sound |
+| Y | all sounds |
 | Start | menu: save, sound delay, voices, output, updates |
 | Start + Select | quit |
+
+On the first page the sticks move four macros, and each sound decides what those do. Press a stick to choose if it stays where you put it or springs back.
 
 If you hear crackling, choose a longer **Sound delay** in the menu.
 
@@ -73,12 +87,11 @@ Pitch bend, the sustain pedal and these work on any channel:
 
 | Controller | Setting | Controller | Setting |
 | --- | --- | --- | --- |
-| 1 | osc 1 position | 24 | osc 2 position |
-| 20, 21, 22, 23 | osc 1 level, pan, detune, width | 25, 26, 27, 28 | osc 2 level, pan, detune, width |
-| 74, 71 | filter cutoff, resonance | 75, 31 | envelope 2 to filter, drive |
+| 1 (mod wheel), 16, 17, 18 | macro 1, 2, 3, 4 | 7, 5 | volume, glide |
+| 19, 20, 21, 22, 23 | osc 1 position, level, pan, detune, width | 24, 25, 26, 27, 28 | osc 2 position, level, pan, detune, width |
+| 29, 30 | sub, noise | 74, 71, 31 | filter cutoff, resonance, drive |
 | 73, 80, 81, 72 | envelope 1 attack, decay, sustain, release | 82, 83, 84, 85 | envelope 2 attack, decay, sustain, release |
-| 76, 77 | LFO 1 rate, amount | 78, 79 | LFO 2 rate, amount |
-| 86, 87 | envelope 2 to osc 1, osc 2 position | 29, 30, 5, 7 | sub, noise, glide, master volume |
+| 76 | LFO 1 rate | 78 | LFO 2 rate |
 
 MIDI over Wi-Fi listens on UDP port 5777 while the synth is open, and anyone in your network can play it. Switch it off in the menu if you do not want that.
 

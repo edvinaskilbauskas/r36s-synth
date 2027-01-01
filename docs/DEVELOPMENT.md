@@ -8,16 +8,20 @@ make bench      # how much of the time each sound takes
 make package    # the release zip, in dist/
 ```
 
-Keys in the window: arrows, Enter (A), Esc (B), F1 (Start), F2 (Y), F3 (X), F4 (Select), Page Up/Down (L1/R1), - and = (L2/R2).
+Keys in the window: arrows, Enter (A), Esc (B), F1 (Start), F2 (Y), F3 (X), F4 (Select), Page Up/Down (L1/R1), - (L2), Tab (R2). W A S D and I J K L are the sticks, Q and E press them.
 
 ## How it fits together
 
 | | |
 | --- | --- |
 | `engine/` | the sound, in C++: a process of its own, so that nothing on the screen can interrupt it |
-| `engine/params.h` | every setting, with its limits, its MIDI controller and its place on the screen. Add one here and the screen, presets and controllers have it |
+| `engine/params.h` | every setting, with its limits, its MIDI controller and its place on the screen. Add one here and its page, presets and controllers have it |
 | `engine/synth.cpp` | voices, and how they are shared out between threads |
-| `app/synth.py` | the screen, presets and menu; talks to the engine in lines of text |
+| `app/synth.py` | what the buttons and sticks do, lists and menu |
+| `app/stages.py` | the pictures. `PAGES` says what each stick does on each page |
+| `app/patch.py` | a sound: values, connections, undo, chance |
+| `app/sound.py` | starts the engine and talks to it in lines of text |
+| `app/sdl.py` | SDL2, soft lines and shapes as triangles, and a kept picture for what does not move |
 | `app/update.py` | updates. It runs first at every start, and a mistake in it can only be repaired from a computer |
 | `tools/midi-bridge.py` | a MIDI port on the PC that sends notes over Wi-Fi |
 
@@ -28,6 +32,8 @@ Keys in the window: arrows, Enter (A), Esc (B), F1 (Start), F2 (Y), F3 (X), F4 (
 - Envelopes, LFOs and filter settings are worked out every 32 samples and smoothed between.
 - The audio thread never locks, allocates or reads files. It runs in real time (`SCHED_FIFO`), with two helpers; the fourth core is left to the screen.
 - The engine starts as root only to get real-time priority, and becomes the normal user right after that.
+
+The screen draws 30 pictures a second while something moves and none while nothing does. How long they took is in `log.txt` after the synth was closed.
 
 On the console, close the synth and run `/roms/ports/r36s-synth/engine-aarch64 --bench`.
 

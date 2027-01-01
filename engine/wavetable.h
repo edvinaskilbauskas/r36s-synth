@@ -7,4 +7,6 @@ extern int16_t waves[TABLES][FRAMES][MIPS][SIZE + 2];
 extern int16_t sine[SIZE + 2];
 constexpr float WAVE_SCALE = 1.0f / 20000;
 void make_waves();
+constexpr int BARS = 48;
+void spectrum(const float *sound, int *bars);   // SIZE samples to bars from 30 Hz to 18 kHz, each 0 to 100
 int mip_for(float step);                // step: of a wave, per sample

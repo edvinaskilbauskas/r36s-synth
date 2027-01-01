@@ -1,4 +1,4 @@
-"""R36S Synth: the screen and the buttons. The sound comes from a process of its own, engine-ARCH."""
+"""R36S Synth: what the buttons and sticks do. The pictures are in stages.py, the sound comes from engine-ARCH."""
 
 import os
 import sys
@@ -10,24 +10,23 @@ if __name__ == "__main__":
 
 import json
 import math
-import platform
-import shutil
-import subprocess
 import threading
 import time
 
+import patch
 import sdl
 import update
+from patch import BY_ID
+from sound import Engine, Mixer
+from stages import CHANNELS, PAGES, Painter, short
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 DATA = os.environ.get("SYNTH_DATA", HERE)
-ENGINE = os.path.join(HERE, "engine-" + {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine()))
 NAME = "R36S Synth"
-
-BG, PANEL, LINE, TEXT, DIM = (16, 18, 26), (27, 30, 43), (52, 58, 80), (235, 238, 250), (140, 148, 175)
-ACCENT, WARM, RED = (77, 208, 190), (255, 179, 92), (255, 99, 99)
-ROWS = 9                                # settings that fit on the screen
 SPEEDS = (("Fast, 9 ms", 128), ("Safe, 17 ms", 256), ("Very safe, 35 ms", 512))       # three periods each
+CHORDS = (("one note", (0,)), ("octaves", (0, 12)), ("fifth", (0, 7, 12)), ("minor", (0, 3, 7, 12)), ("major", (0, 4, 7, 12)))
+NOTES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+PICTURE = 1 / 30.0                      # seconds between two, while something moves
 
 
 def read_json(name, default, folder=DATA):
@@ -39,192 +38,161 @@ def read_json(name, default, folder=DATA):
         return default
 
 
-class Engine:
-    """Starts the sound process and keeps what it says."""
-
-    def __init__(self, period, network, test=None):
-        self.ready, self.error, self.status, self.proc = None, "", [0.0] * 7, None
-        command = test or self.command(period, network)
-        try:
-            self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
-        except OSError as exc:
-            self.error = "The sound engine does not start: %s" % exc
-            return
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        self.reader.start()
-
-    @staticmethod
-    def command(period, network):
-        words = [ENGINE, "--period", str(period)] + ([] if network else ["--no-network"])
-        words += ["--device", os.environ.get("SYNTH_DEVICE", "hw:0,0")]
-        # As root only until it runs in real time; see give_up_root() in engine/main.cpp.
-        if os.geteuid() != 0 and "SYNTH_DEVICE" not in os.environ and shutil.which("sudo") and \
-                subprocess.call(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
-            words = ["sudo", "-n"] + words
-        return words
-
-    def _read(self):
-        for line in self.proc.stdout:
-            kind, _, rest = line.strip().partition(" ")
-            if kind == "s":
-                try:
-                    self.status = [float(w) for w in rest.split()]
-                except ValueError:
-                    pass
-            else:
-                print("engine:", line.strip())
-                if kind == "ready":
-                    self.ready = rest.split()
-                elif kind == "error":
-                    self.error = rest
-        if not self.error:
-            self.error = "The sound engine stopped."
-
-    def send(self, line):
-        try:
-            self.proc.stdin.write(line + "\n")
-        except (OSError, ValueError, AttributeError):
-            pass                        # gone; self.error says so
-
-    def stop(self):
-        if self.proc:
-            self.send("quit")
-            try:
-                self.proc.stdin.close()
-                self.proc.wait(3)
-            except (OSError, subprocess.TimeoutExpired):
-                self.proc.kill()
-                self.proc.wait()
-
-
-class Mixer:
-    """Sends the sound to the jack, and puts things back at the end."""
-
-    def __init__(self, headphones):
-        self.before = self._run("sget", "Playback Path")
-        if self.before and headphones:
-            self._run("sset", "Playback Path", "HP")
-
-    @staticmethod
-    def _run(*words):
-        try:
-            out = subprocess.run(["amixer"] + list(words), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5).stdout
-            return out.decode("utf-8", "replace").partition("Item0: '")[2].partition("'")[0]
-        except (OSError, subprocess.TimeoutExpired):
-            return ""
-
-    def restore(self):
-        if self.before:
-            self._run("sset", "Playback Path", self.before)
-
-
 class App:
-    def __init__(self, windowed=False, engine=None):
-        self.params = json.loads(subprocess.check_output([ENGINE, "--params"]).decode("utf-8"))
-        self.by_id = {p["id"]: p for p in self.params}
-        self.waves = json.loads(subprocess.check_output([ENGINE, "--waves"]).decode("utf-8"))
-        self.pages = list(dict.fromkeys(p["page"] for p in self.params))
+    def __init__(self, windowed=False):
         self.factory = read_json("presets.json", {}, HERE)
-        self.mine = read_json("my-presets.json", {})
-        self.settings = {"preset": "Super saw", "values": None, "speed": 0, "voices": 16, "headphones": True,
-                         "network": True, "updates": True, "checked": 0, "latest": ""}
-        self.settings.update({k: v for k, v in read_json("settings.json", {}).items() if k in self.settings})
-        self.settings["speed"] = min(max(int(self.settings["speed"]), 0), len(SPEEDS) - 1)
-        self.values = self.complete(self.settings["values"] or self.presets().get(self.settings["preset"], {}))
-        self.page, self.row, self.list, self.running = 0, 0, None, True
-        self.note, self.notice, self.changed, self.shown, self.news = None, ("", 0), bool(self.settings["values"]), None, threading.Event()
-        self.test_engine = engine
+        self.mine = {k: v for k, v in read_json("my-presets.json", {}).items() if isinstance(v, dict)}
+        self.settings = {"preset": "Super saw", "values": None, "speed": 0, "voices": 16, "headphones": True, "network": True,
+                         "updates": True, "checked": 0, "latest": "", "spring": [False, True], "welcomed": False}
+        self.settings.update({k: v for k, v in read_json("settings.json", {}).items()
+                              if k in self.settings and (self.settings[k] is None or isinstance(v, type(self.settings[k])) or k == "checked")})
+        self.settings["speed"] = min(max(self.settings["speed"], 0), len(SPEEDS) - 1)
+        self.page, self.picks, self.channel, self.route = 0, {}, 0, 0
+        self.list, self.wheel, self.guide, self.running = None, None, not self.settings["welcomed"], True
+        self.key, self.chord, self.playing, self.latched = 48, 0, (), False
+        self.springs = [0.0] * 4        # how far each macro is pushed right now, where a stick springs back
+        self.flicked = [0.0] * 4        # when a stick that goes step by step may step again
+        self.notice, self.shown, self.midi_at, self.messages, self.level = ("", 0), None, 0, 0, 0.0
+        self.now, self.live, self.seen, self.fresh_at = None, None, "", 0
+        self.began, self.drawn, self.moved, self.times = 0.0, 0.0, time.monotonic(), [0, 0.0, 0.0]
+        self.turned, self.engine = [], None
+        self.patch = patch.Patch(lambda line: self.engine and self.engine.send(line))
+        self.patch.put(self.settings["values"] if isinstance(self.settings["values"], dict) else self.presets().get(self.settings["preset"], {}))
+        self.patch.changed = isinstance(self.settings["values"], dict)
         self.mixer = Mixer(self.settings["headphones"])
         self.screen = sdl.Screen(NAME, os.path.join(HERE, "fonts"), windowed)
         self.input = sdl.Input(self.screen)
+        self.painter = Painter(self)
         self.start_engine()
         result = os.environ.pop("SYNTH_UPDATE", "")
         if result:
-            self.say("Updated to version %s" % update.current() if result == "updated" else "The new version did not start. This is the old one again.", 8)
+            self.say("This is version %s now." % update.current() if result == "updated" else "The new version did not start. This is the old one.", 8)
         if self.settings["updates"] and update.current() and abs(time.time() - self.settings["checked"]) > 20 * 3600:
             threading.Thread(target=self.look, daemon=True).start()
 
+    clock = staticmethod(time.monotonic)
+
     # ------------------------------------------------------------ sound
     def start_engine(self):
-        self.engine = Engine(SPEEDS[self.settings["speed"]][1], self.settings["network"], self.test_engine)
+        self.engine = Engine(SPEEDS[self.settings["speed"]][1], self.settings["network"], lambda name, value: self.turned.append((name, value)))
         self.engine.send("v %d" % self.settings["voices"])
-        self.send_all()
+        self.patch.send_all()
+        self.playing, self.latched, self.messages = (), False, 0
 
     def restart_engine(self):
         self.engine.stop()
         self.start_engine()
 
-    def send_all(self):
-        for name, value in self.values.items():
-            self.engine.send("p %s %.6g" % (name, value))
+    def play(self, on):
+        """The notes of the button."""
+        for note in self.playing:
+            self.engine.send("n %d 0" % note)
+        self.playing = tuple(min(self.key + n, 127) for n in CHORDS[self.chord][1]) if on else ()
+        for note in self.playing:
+            self.engine.send("n %d 100" % note)
+
+    def chord_name(self):
+        return CHORDS[self.chord][0]
 
     def presets(self):
         out = dict(self.factory)
         out.update(self.mine)
         return out
 
-    def complete(self, values):
-        """A preset only says what differs from the default. Anything odd in a file is dropped."""
-        out = {}
-        for p in self.params:
-            v = values.get(p["id"], p["default"])
-            out[p["id"]] = min(max(float(v), p["min"]), p["max"]) if isinstance(v, (int, float)) and v == v else p["default"]
-        return out
-
     def load(self, name):
-        self.settings["preset"], self.changed = name, False
-        self.values = self.complete(self.presets().get(name, {}))
-        self.engine.send("panic")
-        self.send_all()
+        self.settings["preset"] = name
+        self.patch.past, self.patch.future, self.patch.tag, self.patch.changed = [], [], None, False
+        self.patch.put(self.presets().get(name, {}))
+        if self.playing:
+            self.play(True)
 
-    def set(self, p, value):
-        value = min(max(value, p["min"]), p["max"])
-        if p["kind"] not in "le":
-            value = float(round(value))
-        if value != self.values[p["id"]]:
-            self.values[p["id"]], self.changed = value, True
-            self.engine.send("p %s %.6g" % (p["id"], value))
+    # ------------------------------------------------------------ what the pictures ask
+    def row(self):
+        """The knobs of this page: settings, and behind them what an envelope or LFO moves."""
+        page = PAGES[self.page][0]
+        cells = [("p", p["id"]) for p in patch.PARAMS if p["page"] == page]
+        if page == "Play":
+            cells += [("p", "master")]
+        elif page == "Mix":
+            cells = [("p", "osc1_level"), ("p", "osc2_level")] + cells
+        elif self.source():             # and room for one more
+            cells += [("m", m[0], m[1]) for m in self.routes(self.source())[:8 - len(cells)]] + [("+", self.source())]
+        return cells
 
-    def step(self, p, direction, count):
-        """One press. Held longer it goes faster; with R2 in small steps, with L2 in large ones."""
-        v = self.values[p["id"]]
-        if p["kind"] not in "le":
-            if "|" in p["kind"]:
-                if count % 4:
-                    return
-                n = int(p["max"]) + 1
-                self.set(p, (v + direction) % n if count == 0 else v + direction)
-            else:
-                self.set(p, v + direction * (12 if "l2" in self.input.down and p["max"] >= 12 else 1))
-            return
-        size = 0.01 if count < 12 else 0.02 if count < 30 else 0.04
-        size = 0.002 if "r2" in self.input.down else 0.1 if "l2" in self.input.down else size
-        self.set(p, self.at(p, min(max(self.part(p) + direction * size, 0), 1)))
+    def selected(self):
+        return min(self.picks.get(self.page, 0), len(self.row()) - 1)
 
-    def part(self, p):
-        """Where a value is between its limits, 0 to 1."""
-        v = self.values[p["id"]]
-        if p["kind"] == "e":
-            return math.log(v / p["min"]) / math.log(p["max"] / p["min"])
-        return (v - p["min"]) / (p["max"] - p["min"])
+    def routes(self, source):
+        return [m for m in self.patch.mods if m[0] == source]
 
-    @staticmethod
-    def at(p, x):
-        return p["min"] * (p["max"] / p["min"]) ** x if p["kind"] == "e" else p["min"] + (p["max"] - p["min"]) * x
+    def source(self):
+        """The page's own source of movement, if it has one."""
+        name = PAGES[self.page][0].lower().replace(" ", "")
+        return name if name in patch.SOURCES else None
 
-    def words(self, p):
-        v = self.values[p["id"]]
-        if "|" in p["kind"]:
-            return p["kind"].split("|")[int(v)]
-        if p["kind"] == "i":
-            return "%+d" % v if p["min"] < 0 else "%d" % v
-        if "Hz" in p["label"]:
-            return "%.0f" % v if v >= 100 else "%.2f" % v
-        if p["label"].endswith("(s)"):
-            return "%.0f ms" % (v * 1000) if v < 1 else "%.2f s" % v
-        if "cents" in p["label"] or "octaves" in p["label"]:
-            return "%+.1f" % v
-        return "%.0f%%" % (v * 100)
+    def label(self, name):
+        """Macros are called what they move."""
+        if name.startswith("macro"):
+            moved = self.routes(name)
+            return short(moved[0][1]) if moved else "Macro " + name[-1]
+        return BY_ID[name]["page"] if PAGES[self.page][0] == "Mix" and name[:3] == "osc" else BY_ID[name]["label"]
+
+    def described(self, what):
+        """(name, value) of what a stick changes."""
+        if what == "@channel":
+            return "Channel", CHANNELS[self.channel][1]
+        if what == "@level":
+            what = CHANNELS[self.channel][0]
+            return "Level", patch.words(BY_ID[what], self.patch.values[what])
+        if what[0] == "@":
+            routes = self.routes(self.source())
+            m = routes[min(self.route, len(routes) - 1)] if routes else None
+            return ("Target", short(m[1]) if m else "none") if what == "@route" else ("Amount", "%+.0f%%" % (m[2] * 100) if m else "-")
+        value = self.macro(int(what[-1])) if what.startswith("macro") else self.patch.values[what]
+        return self.label(what) if what.startswith("macro") else BY_ID[what]["label"], patch.words(BY_ID[what], value)
+
+    def macro(self, n):
+        return min(max(self.patch.values["macro%d" % n] + self.springs[n - 1], 0.0), 1.0)
+
+    def note_name(self):
+        """Of the newest note, by what the engine plays."""
+        return self.name_now
+
+    name_now = ""
+
+    def wave_now(self):
+        """The latest sound as 96 numbers up to 1, or nothing."""
+        if not self.now or not self.engine.wave:
+            return None, 0
+        points = [int(w) for w in self.engine.wave.split()]
+        top = max(max(points), -min(points))
+        if len(points) != 96 or top < 3:
+            return None, 0
+        scale = min(1.0, 0.45 + top / 500.0) / top      # quiet sounds small, but never too small to see
+        return [p * scale for p in points], top
+
+    def take(self):
+        """What the engine and MIDI said since the last picture."""
+        now = self.clock()
+        if self.engine.live is not self.seen:
+            self.seen = self.engine.live
+            try:
+                numbers = [int(w) for w in self.seen.split()]
+                if len(numbers) == 9 + len(patch.TARGETS):
+                    self.live, self.now, self.fresh_at = numbers[:8], [n / 1000.0 for n in numbers[9:]], now
+                    self.name_now = "%s%d" % (NOTES[numbers[8] % 12], numbers[8] // 12 - 1)
+            except ValueError:
+                pass
+        elif now - self.fresh_at > 0.15:
+            self.live = self.now = None
+        while self.turned:
+            name, value = self.turned.pop(0)
+            if name in BY_ID:
+                self.patch.values[name], self.patch.changed = value, True
+        status = self.engine.status
+        if status[5] != self.messages:
+            self.messages, self.midi_at = status[5], now
+        self.level = max(status[6], self.level * 0.9) if self.now else 0.0
 
     # ------------------------------------------------------------ files
     def save(self, name, data):
@@ -236,29 +204,47 @@ class App:
             self.say("Cannot write to the card.")
             return False
 
-    def differing(self):
-        return {p["id"]: self.values[p["id"]] for p in self.params if abs(self.values[p["id"]] - p["default"]) > 1e-9}
-
     def store(self, name):
-        self.mine[name] = self.differing()
+        self.mine[name] = self.patch.get()
         if self.save("my-presets.json", self.mine):
-            self.settings["preset"], self.changed = name, False
+            self.settings["preset"], self.patch.changed = name, False
             self.say("Saved as %s" % name)
 
-    # ------------------------------------------------------------ lists: presets, menu, questions
-    def open(self, title, items, pick=0):
-        """items: (text, text on the right, what to do)"""
-        self.list = {"title": title, "items": items, "pick": min(max(pick, 0), len(items) - 1)}
+    # ------------------------------------------------------------ lists
+    def open(self, title, items, pick=0, **more):
+        """items: (text, text on the right, what to do). more: "go", what A does; "move", called with the entry
+        that was moved to; "back", called if nothing was chosen; "x", what X does."""
+        self.list = dict(title=title, items=items, pick=min(max(pick, 0), len(items) - 1), **more)
 
     def choose_preset(self):
-        names = list(self.presets())
+        """Every sound can be heard while choosing. B goes back to what was there."""
+        names, now = list(self.presets()), self.settings["preset"]
+        before = (now, self.patch.get(), self.patch.changed, self.patch.past, self.patch.future)
+
+        def back():
+            self.settings["preset"] = before[0]
+            self.patch.put(before[1])
+            self.patch.changed, self.patch.past, self.patch.future = before[2:]
+        self.open("Sounds", [(n, "yours" if n in self.mine else "", lambda: None) for n in names], names.index(now) if now in names else 0,
+                  move=lambda i: self.load(names[i]), back=back, go="take it")
+
+    def save_as(self):
+        name = patch.name_for(self.presets())
+        items = [("Save as %s" % name, "", lambda: self.store(name)), ("Another name", "", self.save_as)]
         now = self.settings["preset"]
-        self.open("Presets", [(n, "mine" if n in self.mine else "", lambda n=n: self.load(n)) for n in names],
-                  names.index(now) if now in names else 0)
+        if now in self.mine:
+            items += [("Save over %s" % now, "", lambda: self.store(now)), ("Delete %s" % now, "", lambda: self.ask_delete(now))]
+        self.open("Save this sound", items)
+
+    def ask_delete(self, name):
+        def delete():
+            del self.mine[name]
+            self.save("my-presets.json", self.mine)
+            self.load("Init")
+        self.open("Delete %s?" % name, [("No, keep it", "", lambda: None), ("Yes, delete it", "", delete)])
 
     def menu(self, pick=0):
         s = self.settings
-        free = next(n for n in range(1, 10000) if "User %d" % n not in self.mine)
         again = lambda change: lambda: (change(), self.menu(self.list_at))      # noqa: E731
 
         def flip(key, restart=False):
@@ -276,31 +262,49 @@ class App:
 
         def jack():
             flip("headphones")
-            self.mixer._run("sset", "Playback Path", "HP" if s["headphones"] else "SPK_HP")
+            self.mixer.choose(s["headphones"])
 
-        items = [("Save as new preset", "User %d" % free, lambda: self.store("User %d" % free))]
-        if s["preset"] in self.mine:
-            items += [("Save over this preset", s["preset"], lambda: self.store(s["preset"])),
-                      ("Delete this preset", s["preset"], lambda: self.ask_delete(s["preset"]))]
-        items += [("Stop all notes", "", lambda: self.engine.send("panic")),
-                  ("Sound delay", SPEEDS[s["speed"]][0], again(speed)),
-                  ("Most voices", str(s["voices"]), again(voices)),
-                  ("Output", "Jack only" if s["headphones"] else "Jack and speaker", again(jack)),
-                  ("MIDI over Wi-Fi", "On" if s["network"] else "Off", again(lambda: flip("network", True))),
-                  ("Look for updates", "Newer: %s" % s["latest"] if update.newer(s["latest"]) else "Version %s" % (update.current() or "from source"), self.updates),
-                  ("Look for updates daily", "On" if s["updates"] else "Off", again(lambda: flip("updates"))),
-                  ("Quit", "", self.quit)]
-        self.open("Menu", items, pick)
+        version = "version %s is out" % s["latest"] if update.newer(s["latest"]) else "version %s" % (update.current() or "from source")
+        self.open("Menu", [
+            ("Save this sound", s["preset"], self.save_as),
+            ("Sound delay", SPEEDS[s["speed"]][0], again(speed)),
+            ("Most voices", str(s["voices"]), again(voices)),
+            ("Output", "jack only" if s["headphones"] else "jack and speaker", again(jack)),
+            ("MIDI over Wi-Fi", "on" if s["network"] else "off", again(lambda: flip("network", True))),
+            ("Look for updates", version, self.updates),
+            ("Look for updates daily", "on" if s["updates"] else "off", again(lambda: flip("updates"))),
+            ("Stop all notes", "", self.panic),
+            ("Quit", "", self.quit)], pick)
 
-    def ask_delete(self, name):
-        def delete():
-            del self.mine[name]
-            self.save("my-presets.json", self.mine)
-            self.load("Init")
-        self.open("Delete %s?" % name, [("No, keep it", "", lambda: None), ("Yes, delete it", "", delete)])
+    def panic(self):
+        self.playing, self.latched = (), False
+        self.engine.send("panic")
 
     def quit(self):
         self.running = False
+
+    def pick_target(self):
+        """From the source's side: what should this LFO, envelope or macro move?"""
+        cell = self.row()[self.selected()]
+        source = cell[1] if cell[1] in patch.SOURCES else self.source()
+        names = [t for t in patch.TARGETS if not self.patch.find(source, t)]
+        linked = [m[1] for m in self.routes(source)]
+
+        def chosen(t):
+            if not self.patch.find(source, t):
+                self.patch.remember("connect", self.clock())
+                self.patch.connect(source, t, 0.25)
+                self.route = len(self.routes(source)) - 1
+            self.open_wheel(t, source, True)
+        self.open("What should %s move?" % (self.label(source) if source.startswith("macro") and not linked else source.replace("macro", "macro ").replace("lfo", "LFO ").replace("env", "envelope ")),
+                  [(patch.title(t), "connected", lambda t=t: chosen(t)) for t in linked] + [(patch.title(t), "", lambda t=t: chosen(t)) for t in names], len(linked) if names else 0)
+
+    def open_wheel(self, target, source=None, known=False):
+        if not known:
+            self.patch.remember("wheel", self.clock())
+        first = source or next((m[0] for m in self.patch.mods if m[1] == target), "lfo1")
+        self.wheel = {"target": target, "pick": patch.SOURCES.index(first)}
+        self.patch.tag = ("wheel", self.clock() + 1e9)          # all that happens there is one step back
 
     # ------------------------------------------------------------ updates
     def look(self):
@@ -308,7 +312,8 @@ class App:
         try:
             self.settings["latest"] = update.latest().version
             self.settings["checked"] = time.time()
-            self.news.set()
+            if update.newer(self.settings["latest"]):
+                self.say("Version %s is out: Start > Look for updates" % self.settings["latest"], 8)
         except update.UpdateError as exc:
             print("update:", exc)
 
@@ -330,12 +335,12 @@ class App:
                   [("Update now", "%.1f MB" % (release.size / 1e6), lambda: self.install(release)), ("Later", "", lambda: None)])
 
     def install(self, release):
-        self.engine.send("panic")
-        drawn = [0.0]
+        self.panic()
+        last = [0.0]
 
         def progress(done):
-            if time.time() - drawn[0] > 0.2:
-                drawn[0] = time.time()
+            if self.clock() - last[0] > 0.2:
+                last[0] = self.clock()
                 self.busy("Downloading %s: %d%%" % (release.version, 100 * done // max(release.size, done, 1)))
         try:
             update.stage(release, progress)
@@ -350,44 +355,218 @@ class App:
         """count: 0 when pressed, then how often it repeated; None when let go."""
         if name == "quit":
             self.running = False
-        elif name == "a" and count is None:
-            if self.note is not None:
-                self.engine.send("n %d 0" % self.note)
-                self.note = None
+        elif name == "r2":
+            if count is None:
+                if not self.latched:
+                    self.play(False)
+            else:
+                self.latched = False
+                self.play(True)
+        elif name == "select" and count is None and not self.guide and self.help_armed:
+            self.guide = True
         elif count is None:
             return
+        elif self.guide:
+            self.guide, self.settings["welcomed"] = False, True
+            self.help_armed = False
+        elif name == "select":
+            self.help_armed = True      # shown when let go, as Start + Select quits
         elif self.list:
-            box, n = self.list, len(self.list["items"])
-            if name in ("up", "down"):
-                to = box["pick"] + (1 if name == "down" else -1)
-                box["pick"] = to % n if count == 0 else min(max(to, 0), n - 1)
-            elif name == "a":
-                self.list, self.list_at = None, box["pick"]
-                box["items"][box["pick"]][2]()
-            elif name in ("b", "start", "y"):
-                self.list = None
+            self.press_list(name, count)
+        elif self.wheel:
+            self.press_wheel(name, count)
+        elif "r2" in self.input.down and name in ("a", "up", "down", "left", "right"):
+            if name == "a":
+                self.latched = True
+            elif name in ("up", "down"):
+                self.key = min(max(self.key + (12 if name == "up" else -12), 24), 96)
+            else:
+                self.chord = (self.chord + (1 if name == "right" else -1)) % len(CHORDS)
+            if name != "a":
+                self.play(True)
         elif name == "start":
             self.menu()
         elif name == "y":
             self.choose_preset()
         elif name in ("l1", "r1"):
-            self.page, self.row = (self.page + (1 if name == "r1" else -1)) % len(self.pages), 0
-        elif name in ("up", "down"):
-            self.row = (self.row + (1 if name == "down" else -1)) % len(self.rows())
+            self.page, self.route = (self.page + (1 if name == "r1" else -1)) % len(PAGES), 0
+        elif name == "b":
+            redo = "l2" in self.input.down
+            if not self.patch.back(redo):
+                self.say("Nothing to %s." % ("do again" if redo else "undo"), 1.2)
+        elif name in ("l3", "r3"):
+            self.press_stick(0 if name == "l3" else 1)
         elif name in ("left", "right"):
-            self.step(self.rows()[self.row], 1 if name == "right" else -1, count)
-        elif name == "x":
-            self.set(self.rows()[self.row], self.rows()[self.row]["default"])
+            n = len(self.row())
+            self.picks[self.page] = (self.selected() + (1 if name == "right" else -1)) % n
+        else:
+            self.press_knob(name, count)
+
+    help_armed = False
+
+    def press_knob(self, name, count):
+        cell, way = self.row()[self.selected()], {"up": 1, "down": -1}.get(name, 0)
+        now = self.clock()
+        if name == "x" and PAGES[self.page][0] == "Play":
+            self.patch.remember("dice", now)
+            self.patch.tag = None
+            self.patch.dice()
+            self.say("A relative of %s. B brings it back." % self.settings["preset"], 2)
+        elif cell[0] == "+":
+            if name == "a":
+                self.pick_target()
+        elif cell[0] == "m":
+            m = self.patch.find(cell[1], cell[2])
+            if name == "a":
+                self.open_wheel(cell[2], cell[1])
+            else:
+                self.patch.remember(cell, now)
+                self.patch.connect(cell[1], cell[2], 0 if name == "x" else m[2] + way * self.step(count) or way * 0.002)
         elif name == "a":
-            self.note = 60
-            self.engine.send("n 60 100")
+            if cell[1].startswith("macro") or self.source() and not BY_ID[cell[1]]["mod"]:
+                self.pick_target()
+            elif BY_ID[cell[1]]["mod"]:
+                self.open_wheel(cell[1])
+            else:
+                self.say("Nothing can move %s. Try a knob like Cutoff." % BY_ID[cell[1]]["label"], 2)
+        elif name == "x":
+            self.patch.remember("reset " + cell[1], now)
+            self.patch.set(cell[1], BY_ID[cell[1]]["default"])
+        elif way:
+            p = BY_ID[cell[1]]
+            self.patch.remember(cell[1], now)
+            if patch.smooth(p):
+                self.patch.set(cell[1], patch.at(p, self.patch.part(cell[1]) + way * self.step(count)))
+            elif patch.choices(p):
+                if count % 4 == 0:
+                    n = len(patch.choices(p))
+                    self.patch.set(cell[1], (self.patch.values[cell[1]] + way) % n if count == 0 else self.patch.values[cell[1]] + way)
+            else:
+                self.patch.set(cell[1], self.patch.values[cell[1]] + way)
 
-    def rows(self):
-        return [p for p in self.params if p["page"] == self.pages[self.page]]
+    def step(self, count):
+        """How far a knob goes with one press. Held longer, it goes faster."""
+        return 0.002 if "l2" in self.input.down else 0.01 if count < 12 else 0.02 if count < 30 else 0.04
 
-    # ------------------------------------------------------------ picture
+    def press_stick(self, side):
+        page = PAGES[self.page]
+        if page[0] == "Play":
+            self.settings["spring"][side] = not self.settings["spring"][side]
+            return
+        self.patch.remember("sticks %d" % side, self.clock())
+        self.patch.tag = None
+        for what in page[3 + side]:
+            if what == "@level":
+                what = CHANNELS[self.channel][0]
+            if what[0] != "@":
+                self.patch.set(what, BY_ID[what]["default"])
+
+    def press_list(self, name, count):
+        box, n = self.list, len(self.list["items"])
+        if name in ("up", "down", "l1", "r1"):
+            to = box["pick"] + {"up": -1, "down": 1, "l1": -8, "r1": 8}[name]
+            to = to % n if count == 0 and name in ("up", "down") else min(max(to, 0), n - 1)
+            if to != box["pick"]:
+                box["pick"] = to
+                if "move" in box:
+                    box["move"](to)
+        elif name == "a":
+            self.list, self.list_at = None, box["pick"]
+            box["items"][box["pick"]][2]()
+        elif name in ("b", "start", "y"):
+            self.list = None
+            if "back" in box:
+                box["back"]()
+
+    def press_wheel(self, name, count):
+        wheel = self.wheel
+        source = patch.SOURCES[wheel["pick"]]
+        m = self.patch.find(source, wheel["target"])
+        if name in ("left", "right"):
+            wheel["pick"] = (wheel["pick"] + (1 if name == "right" else -1)) % len(patch.SOURCES)
+        elif name in ("up", "down"):
+            self.patch.connect(source, wheel["target"], (m[2] if m else 0) + (1 if name == "up" else -1) * self.step(count))
+        elif name == "x":
+            self.patch.connect(source, wheel["target"], 0)
+        elif name in ("a", "b", "start"):
+            self.wheel, self.patch.tag = None, None
+            if name == "b":
+                self.patch.back()
+
+    # ------------------------------------------------------------ sticks
+    def sticks(self, seconds):
+        """Pushing a stick moves things, faster the further it goes; letting go leaves them there."""
+        axes = list(self.input.axes)
+        if self.guide or self.list:
+            return
+        if self.wheel:
+            x, y = axes[:2]
+            if math.hypot(x, y) > 0.6:
+                self.wheel["pick"] = int(round((math.atan2(y, x) + math.pi / 2) / (math.pi / 4))) % 8
+            if axes[3]:
+                source = patch.SOURCES[self.wheel["pick"]]
+                m = self.patch.find(source, self.wheel["target"])
+                self.patch.connect(source, self.wheel["target"], (m[2] if m else 0) + self.speed(-axes[3]) * seconds)
+            return
+        page = PAGES[self.page]
+        for side in (0, 1):
+            x, y = axes[side * 2], -axes[side * 2 + 1]          # up is more
+            if page[0] == "Play" and self.settings["spring"][side]:
+                for n, d in ((side * 2, x), (side * 2 + 1, y)):
+                    if d != self.springs[n]:
+                        self.springs[n] = d
+                        self.engine.send("p macro%d %.4g" % (n + 1, self.macro(n + 1)))
+                continue
+            if any(self.springs[side * 2:side * 2 + 2]):        # left the page with the stick pushed
+                for n in (side * 2, side * 2 + 1):
+                    self.springs[n] = 0.0
+                    self.engine.send("p macro%d %.4g" % (n + 1, self.macro(n + 1)))
+            # Mostly across or mostly up: the thumb meant only that.
+            if abs(x) > 1.7 * abs(y):
+                y = 0.0
+            elif abs(y) > 1.7 * abs(x):
+                x = 0.0
+            for i, d in ((0, x), (1, y)):
+                self.axis(side * 2 + i, page[3 + side][i], d, seconds)
+
+    def speed(self, d):
+        """Of a stick, in knob turns a second."""
+        return math.copysign(abs(d) ** 2.2, d) * (0.12 if "l2" in self.input.down else 0.95)
+
+    def axis(self, n, what, d, seconds):
+        now = self.clock()
+        stepping = what in ("@channel", "@route") or what[0] != "@" and not patch.smooth(BY_ID[what])
+        if stepping:
+            if abs(d) < 0.3:
+                self.flicked[n] = 0.0
+            elif abs(d) > 0.6 and now > self.flicked[n]:
+                self.flicked[n] = now + (0.22 if self.flicked[n] else 0.45)
+                way = 1 if d > 0 else -1
+                if what == "@channel":
+                    self.channel = (self.channel + way) % len(CHANNELS)
+                elif what == "@route":
+                    self.route = (self.route + way) % max(len(self.routes(self.source())), 1)
+                else:
+                    self.patch.remember("stick " + what, now)
+                    self.patch.set(what, (self.patch.values[what] + way) % (BY_ID[what]["max"] + 1))
+            return
+        if not d:
+            return
+        if what == "@amount":
+            routes = self.routes(self.source())
+            if routes:
+                m = routes[min(self.route, len(routes) - 1)]
+                self.patch.remember("stick " + m[1], now)
+                self.patch.connect(m[0], m[1], m[2] + self.speed(d) * seconds or math.copysign(0.001, d))
+            return
+        if what == "@level":
+            what = CHANNELS[self.channel][0]
+        self.patch.remember("stick " + what, now)
+        self.patch.set(what, patch.at(BY_ID[what], self.patch.part(what) + self.speed(d) * seconds))
+
+    # ------------------------------------------------------------ running
     def say(self, text, seconds=3):
-        self.notice = (text, time.time() + seconds)
+        self.notice = (text, self.clock() + seconds)
 
     def busy(self, text):
         self.say(text, 60)
@@ -395,107 +574,39 @@ class App:
         self.notice = ("", 0)
 
     def draw(self):
-        s = self.screen
-        s.clear(BG)
-        load, _, voices, lost, devices, _, level = (self.engine.status + [0.0] * 7)[:7]
-        s.fill(0, 0, sdl.W, 44, PANEL)
-        s.text(14, 9, self.settings["preset"] + (" *" if self.changed else ""), 20, TEXT, True)
-        s.text(626, 6, "%d voice%s   CPU %d%%" % (voices, "" if voices == 1 else "s", load * 100), 13, RED if load > 0.8 else DIM, right=True)
-        right = "%d dropouts" % lost if lost else "USB MIDI" if devices else "MIDI over Wi-Fi" if self.settings["network"] else "no MIDI device"
-        s.text(626, 23, right, 13, WARM if lost else DIM, right=True)
-        s.fill(0, 42, int(sdl.W * min(level, 1)), 2, RED if level > 0.97 else ACCENT)
-        if self.list:
-            self.draw_list()
-        else:
-            self.draw_page()
-        text = self.notice[0] if time.time() < self.notice[1] else self.engine.error
-        if text:
-            s.fill(0, 416, sdl.W, 32, RED if text == self.engine.error else WARM)
-            s.text(14, 422, text, 15, BG, True)
-        s.show()
+        self.began = start = self.clock()
+        self.painter.draw()
+        took = self.clock() - start
+        self.times = [self.times[0] + 1, self.times[1] + took, max(self.times[2], took if self.times[0] > 20 else 0)]
+        self.drawn = self.clock()
 
-    def draw_list(self):
-        s, box = self.screen, self.list
-        s.text(14, 54, box["title"], 17, ACCENT, True)
-        first = min(max(box["pick"] - 5, 0), max(len(box["items"]) - 11, 0))
-        for i, (text, right, _) in enumerate(box["items"][first:first + 11]):
-            y, on = 84 + i * 32, first + i == box["pick"]
-            if on:
-                s.fill(8, y, sdl.W - 16, 30, LINE)
-            s.text(18, y + 5, text, 16, TEXT if on else DIM, on)
-            s.text(622, y + 6, right, 14, ACCENT if on else DIM, right=True)
-        s.text(14, 455, "A  choose     B  back", 13, DIM)
-
-    def draw_page(self):
-        s, x = self.screen, 10
-        for i, page in enumerate(self.pages):
-            short = page.split()[0] + (" " + page.split()[1] if page[:3] in ("Osc", "Env") else "")
-            w = s.measure(short, 13, True) + 16
-            if i == self.page:
-                s.fill(x, 52, w, 24, ACCENT)
-            s.text(x + 8, 56, short, 13, BG if i == self.page else DIM, True)
-            x += w + 6
-        rows = self.rows()
-        picture = self.pages[self.page][:3] in ("Osc", "Env")
-        top, height = (176, 26) if picture else (88, 33)
-        if picture:
-            self.draw_picture(10, 86, 620, 82)
-        first = min(max(self.row - ROWS + 1, 0), max(len(rows) - ROWS, 0))
-        for i, p in enumerate(rows[first:first + ROWS]):
-            y, on = top + i * height, first + i == self.row
-            if on:
-                s.fill(8, y - 1, sdl.W - 16, height - 2, PANEL)
-            s.text(18, y + 2, p["label"], 15, TEXT if on else DIM, on)
-            s.fill(260, y + height // 2 - 4, 250, 5, LINE)
-            part = self.part(p)
-            zero = -p["min"] / (p["max"] - p["min"]) if p["min"] < 0 < p["max"] else 0
-            a, b = sorted((part, zero))
-            s.fill(260 + 250 * a, y + height // 2 - 4, max(250 * (b - a), 2), 5, ACCENT if on else DIM)
-            s.text(622, y + 2, self.words(p), 15, TEXT if on else DIM, on, right=True)
-        s.text(14, 455, "L1/R1  page    A  play    X  reset    Y  presets    R2/L2  fine/coarse    Start  menu", 13, DIM)
-        if update.newer(self.settings["latest"]):
-            s.text(626, 455, "Update!", 13, WARM, True, right=True)
-
-    def draw_picture(self, x, y, w, h):
-        """The wave of an oscillator, or the shape of an envelope."""
-        s, page = self.screen, self.pages[self.page]
-        s.fill(x, y, w, h, PANEL)
-        pre, mid = page[:3].lower() + page[4], y + h // 2
-        if page.startswith("Osc"):
-            table = self.waves[int(self.values[pre + "_wave"])]
-            at = self.values[pre + "_pos"] * (len(table) - 1)
-            a, b = table[int(at)], table[min(int(at) + 1, len(table) - 1)]
-            wave = [p + (q - p) * (at - int(at)) for p, q in zip(a, b)]
-            wave.append(wave[0])
-            top = max(max(map(abs, wave)), 1)
-            s.fill(x, mid, w, 1, LINE)
-            s.lines([(x + w * i / 64.0, mid - v / top * (h / 2 - 6)) for i, v in enumerate(wave)], ACCENT)
-            return
-        times = [self.part(self.by_id[pre + k]) * w * 0.28 + 2 for k in ("_a", "_d", "_r")]
-        full, low = h - 10, y + h - 5
-        sus = low - full * self.values[pre + "_s"]
-        points = [(x + 4, low), (x + 4 + times[0], low - full)]
-        points += [(points[1][0] + times[1] * t / 8.0, sus + (low - full - sus) * (1 - t / 8.0) ** 3) for t in range(1, 9)]
-        points.append((points[-1][0] + w * 0.1, sus))
-        points += [(points[10][0] + times[2] * t / 8.0, low + (sus - low) * (1 - t / 8.0) ** 3) for t in range(1, 9)]
-        s.lines(points, ACCENT)
-
-    # ------------------------------------------------------------ running
     def look_of_it(self):
         """If this stays the same, so does the picture."""
         st = self.engine.status
-        return (int(st[0] * 50), st[2:5], int(st[6] * 64) if len(st) > 6 else 0, self.engine.error, time.time() < self.notice[1],
-                self.settings["latest"])
+        now = self.clock()
+        return (int(st[0] * 50), st[2], st[4], self.engine.error, now < self.notice[1], now - self.midi_at < 0.15, self.now is None)
 
-    def turn(self, wait=100):
-        """Buttons, then a new picture if anything changed."""
-        events = self.input.get(wait)
+    def turn(self, wait=0.1):
+        """Waits for buttons, or for the time of the next picture; then does and shows what is new."""
+        moving = any(self.input.axes) or self.now
+        until = max(self.began + PICTURE, self.drawn + 0.006) if moving else self.clock() + wait
+        events = []
+        while True:
+            events += self.input.get(max(1, int((until - self.clock()) * 1000)))
+            if self.clock() >= until or not moving and (events or any(self.input.axes)):
+                break
+        now = self.clock()
         for name, count in events:
             self.press(name, count)
+        self.sticks(min(now - self.moved, 0.1) if moving else 0.02)
+        self.moved = now
+        self.take()
+        self.mixer.look()
         look = self.look_of_it()
-        if events or look != self.shown:
+        if events or moving or any(self.input.axes) or look != self.shown:
             self.shown = look
-            self.draw()
+            if self.running:
+                self.draw()
         if self.engine.ready or self.engine.error.startswith("no sound"):       # the new version works, whatever the jack does
             update.proven()
 
@@ -507,9 +618,11 @@ class App:
             self.close()
 
     def close(self):
+        if self.times[0]:
+            print("screen: %d pictures, %.1f ms each, %.1f ms at worst" % (self.times[0], self.times[1] * 1000 / self.times[0], self.times[2] * 1000))
         self.engine.stop()
         self.mixer.restore()
-        self.settings["values"] = self.differing() if self.changed else None
+        self.settings["values"] = self.patch.get() if self.patch.changed else None
         self.save("settings.json", self.settings)
         sdl.Quit()
 

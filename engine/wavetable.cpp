@@ -98,3 +98,17 @@ int mip_for(float step) {
   while (m < MIPS - 1 && ((SIZE / 2 - 1) >> m) * step > limit) m++;
   return m;
 }
+
+void spectrum(const float *sound, int *bars) {
+  std::vector<cf> a(SIZE);
+  for (int i = 0; i < SIZE; i++) a[i] = sound[i] * (0.5f - 0.5f * cosf(2 * float(M_PI) * i / SIZE));
+  fft(a);
+  for (int b = 0; b < BARS; b++) {
+    auto edge = [](int n) { return 30 * powf(600, n / float(BARS)) * SIZE / RATE; };
+    float from = edge(b), to = edge(b + 1), most = 0;
+    int first = int(from + 0.5f), last = int(to + 0.5f);
+    for (int i = first; i <= (last > first ? last - 1 : first) && i < SIZE / 2; i++) most = fmaxf(most, std::abs(a[i]));
+    float db = 20 * log10f(most / (SIZE / 4) + 1e-9f) + 1.5f * b / (BARS / 10.f);       // tilted, so that the top shows too
+    bars[b] = db < -66 ? 0 : db > 0 ? 100 : int((db + 66) / 0.66f);
+  }
+}

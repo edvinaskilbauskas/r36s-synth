@@ -1,6 +1,9 @@
 // The sound process. The screen (app/synth.py) starts it and talks to it in lines:
-//   in:   p ID VALUE | n NOTE VELOCITY | v VOICES | panic | quit
+//   in:   p ID VALUE | m SLOT SOURCE TARGET AMOUNT | n NOTE VELOCITY | v VOICES | panic | quit
 //   out:  ready PERIOD BUFFER REALTIME | s LOAD PEAK VOICES DROPOUTS MIDI_DEVICES MIDI_MESSAGES LEVEL | error TEXT
+//         p ID VALUE: MIDI turned it. And 30 times a second while something sounds, for the pictures, in thousandths:
+//         l STAGE ENV (of envelope 1, then 2) PHASE VALUE (of LFO 1, then 2) NOTE and the knobs that can be modulated, as they are now
+//         w 96 points of the wave | f 48 bars of the spectrum
 #include <grp.h>
 #include <pthread.h>
 #include <sched.h>
@@ -45,12 +48,22 @@ static int find(const char *id) {
   return -1;
 }
 
+static int find_target(const char *id) {
+  for (int p = 0, t = 0; p < PARAM_COUNT; t += PARAM[p++].mod) if (PARAM[p].mod && !strcmp(PARAM[p].id, id)) return t;
+  return -1;
+}
+
+static int find_source(const char *id) {
+  for (int i = 0; i < SOURCE_COUNT; i++) if (!strcmp(SOURCE[i], id)) return i;
+  return -1;
+}
+
 static void print_params() {
   printf("[");
   for (int p = 0; p < PARAM_COUNT; p++) {
     const ParamInfo &i = PARAM[p];
-    printf("%s\n {\"id\": \"%s\", \"page\": \"%s\", \"label\": \"%s\", \"min\": %g, \"max\": %g, \"default\": %g, \"cc\": %d, \"kind\": \"%s\"}",
-           p ? "," : "", i.id, i.page, i.label, i.lo, i.hi, i.def, i.cc, i.kind);
+    printf("%s\n {\"id\": \"%s\", \"page\": \"%s\", \"label\": \"%s\", \"min\": %g, \"max\": %g, \"default\": %g, \"cc\": %d, \"kind\": \"%s\", \"mod\": %s}",
+           p ? "," : "", i.id, i.page, i.label, i.lo, i.hi, i.def, i.cc, i.kind, i.mod ? "true" : "false");
   }
   printf("\n]\n");
 }
@@ -84,6 +97,7 @@ static void bench(int helpers, int period) {
       s.set(P_osc2_unison, patch.unison);
       s.set(P_osc2_level, patch.osc2 * 0.7f);
       s.set(P_osc1_pos, 0.5f);
+      s.connect(0, S_env2, T_cutoff, 0.2f), s.connect(1, S_lfo1, T_osc1_pos, 0.1f);
       s.set(P_osc2_pos, 0.55f);
       s.set(P_filter_type, patch.filter);
       for (int v = 0; v < voices; v++) s.midi({0x90, uint8_t(36 + v * 2), 100});
@@ -102,7 +116,7 @@ static void bench(int helpers, int period) {
 }
 
 // Notes and settings from the command line to a file of raw floats, for the tests.
-// offline FILE SECONDS HELPERS PERIOD [ID=VALUE | SECONDS:NOTE:VELOCITY | SECONDS:cc:NUMBER:VALUE | SECONDS:bend:VALUE]...
+// offline FILE SECONDS HELPERS PERIOD [ID=VALUE | mod=SOURCE:TARGET:AMOUNT | SECONDS:NOTE:VELOCITY | SECONDS:cc:NUMBER:VALUE | SECONDS:bend:VALUE]...
 static int offline(int argc, char **argv) {
   if (argc < 4) return 2;
   const int frames = int(atof(argv[1]) * RATE), period = atoi(argv[3]);
@@ -110,6 +124,7 @@ static int offline(int argc, char **argv) {
   struct Timed { int at; Event e; };
   std::vector<Timed> events;
   Synth s(atoi(argv[2]));
+  int slot = 0;
   for (int i = 4; i < argc; i++) {
     std::string word = argv[i];
     size_t eq = word.find('=');
@@ -117,7 +132,13 @@ static int offline(int argc, char **argv) {
     int x, y;
     if (eq != std::string::npos) {
       int p = find(word.substr(0, eq).c_str());
-      if (word.substr(0, eq) == "voices") s.polyphony = atoi(word.c_str() + eq + 1);
+      char from[32], to[32];
+      if (word.substr(0, eq) == "mod") {
+        float amount;
+        if (sscanf(word.c_str() + eq + 1, "%31[^:]:%31[^:]:%f", from, to, &amount) != 3 || find_source(from) < 0 || find_target(to) < 0)
+          return fprintf(stderr, "no connection %s\n", word.c_str()), 2;
+        s.connect(slot++, find_source(from), find_target(to), amount);
+      } else if (word.substr(0, eq) == "voices") s.polyphony = atoi(word.c_str() + eq + 1);
       else if (p < 0) return fprintf(stderr, "no setting %s\n", word.c_str()), 2;
       else s.set(p, float(atof(word.c_str() + eq + 1)));
     } else if (sscanf(argv[i], "%f:cc:%d:%d", &at, &x, &y) == 3) events.push_back({int(at * RATE), {0xB0, uint8_t(x), uint8_t(y)}});
@@ -174,12 +195,55 @@ static void play(Synth &s, Speaker &out, unsigned period) {
   }
 }
 
+// The latest sound as 96 points: three turns of the newest note, from where the wave goes up, so that the picture stands still.
+static void print_sound(Synth &s) {
+  constexpr int MOST = Synth::HEARD / 2, POINTS = 96;
+  static float sound[MOST];
+  const unsigned end = s.heard_at.load(std::memory_order_acquire);
+  for (int i = 0; i < MOST; i++) sound[i] = s.heard[(end - MOST + unsigned(i)) % Synth::HEARD].load(std::memory_order_relaxed);
+  float turn = RATE / fmaxf(s.live.hz.load(), 20);
+  while (turn < 60) turn *= 2;
+  const float length = fminf(3 * turn, MOST / 2.f);
+  int from = MOST - int(length) - 2;
+  const int stop = from - int(turn) * 2 > 1 ? from - int(turn) * 2 : 1;
+  float steepest = 0;
+  for (int i = from; i > stop; i--) {
+    float up = sound[i + 1] - sound[i - 1];
+    if (sound[i - 1] < 0 && sound[i] >= 0 && up > steepest * 1.02f) steepest = up, from = i;
+  }
+  char line[2048];
+  int n = sprintf(line, "w");
+  for (int i = 0; i < POINTS; i++) {
+    float at = float(from) + length * float(i) / POINTS;
+    int k = int(at);
+    n += sprintf(line + n, " %d", int((sound[k] + (sound[k + 1] - sound[k]) * (at - float(k))) * 1000));
+  }
+  printf("%s\n", line);
+  int bars[BARS];
+  spectrum(sound + MOST - SIZE, bars);
+  n = sprintf(line, "f");
+  for (int b : bars) n += sprintf(line + n, " %d", b);
+  printf("%s\n", line);
+}
+
+static void print_live(Synth &s) {
+  char line[1024];
+  int n = sprintf(line, "l");
+  auto add = [&](float x) { n += sprintf(line + n, " %d", int(lrintf(x * 1000))); };
+  for (int i = 0; i < 2; i++) n += sprintf(line + n, " %d", s.live.stage[i].load()), add(s.live.env[i]);
+  for (int i = 0; i < 2; i++) add(s.live.phase[i]), add(s.live.lfo[i]);
+  n += sprintf(line + n, " %d", int(lrintf(69 + 12 * log2f(fmaxf(s.live.hz, 8) / 440))));
+  for (auto &x : s.live.now) add(x);
+  printf("%s\n", line);
+}
+
 static void listen(Synth &s) {          // to the screen
-  char line[256], id[64];
+  char line[256], id[64], to[64];
   float value;
   int a, b;
   while (!quit && fgets(line, sizeof line, stdin)) {
     if (sscanf(line, "p %63s %f", id, &value) == 2) s.set(find(id), value);
+    else if (sscanf(line, "m %d %63s %63s %f", &a, id, to, &value) == 4) s.connect(a, find_source(id), find_target(to), value);
     else if (sscanf(line, "n %d %d", &a, &b) == 2) s.from_screen.push({0x90, uint8_t(a & 127), uint8_t(b & 127)});
     else if (sscanf(line, "v %d", &a) == 1) s.polyphony = a < 1 ? 1 : a > VOICES ? VOICES : a;
     else if (!strncmp(line, "panic", 5)) s.from_screen.push({0xB0, 120, 0});
@@ -233,8 +297,18 @@ int main(int argc, char **argv) {
   words.detach();                       // it may wait for a line that never comes
   sched_param p{};
   pthread_setschedparam(pthread_self(), SCHED_OTHER, &p);
-  while (!quit) {
-    usleep(100000);
+  for (int tick = 0, after = 0; !quit; tick++) {
+    usleep(33000);
+    for (uint64_t bits = synth.touched.exchange(0); bits; bits &= bits - 1) {
+      int p = __builtin_ctzll(bits);
+      printf("p %s %.6g\n", PARAM[p].id, synth.get(p));
+    }
+    if (sounding || after > 0) {        // and a few after the end, for the pictures to come to rest
+      after = sounding ? 4 : after - 1;
+      print_live(synth);
+      print_sound(synth);
+    }
+    if (tick % 3) continue;
     printf("s %.3f %.3f %d %d %d %u %.3f\n", load.load(), worst.exchange(0), sounding.load(), dropouts.load(),
            midi.devices.load(), midi.messages.load(), loudest.exchange(0));
   }

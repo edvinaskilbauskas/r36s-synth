@@ -41,14 +41,15 @@ struct Envelope {
   void next(float attack_step, float decay, float sustain, float release);
 };
 
-struct Oscillator { uint32_t phase[UNISON]; };
+struct Oscillator { uint32_t phase[UNISON]; float left = 0, right = 0; };     // and how loud it was a block ago
 
 struct Voice {
   int note = -1;
   bool held = false, pedal = false;     // the key is down; only the pedal keeps it
   unsigned age = 0;
-  float velocity = 0, pitch = 0, gain = 0;
-  float cutoff = -1, pos1 = 0, pos2 = 0;
+  float velocity = 0, hit = 0, pitch = 0, gain = 0, cutoff = 0, sub_gain = 0, noise_gain = 0;
+  struct { float phase, value; uint32_t turn; } lfo[2] = {};
+  float now[TARGET_COUNT] = {};         // the knobs as they are for this voice, 0 to 1, modulation and all
   Envelope env1, env2;
   Oscillator osc1, osc2;
   uint32_t sub = 0, noise = 1;
@@ -67,8 +68,19 @@ class Synth {
   float get(int param) const { return params[param].load(std::memory_order_relaxed); }
   void midi(const Event &e);            // only from the thread that calls render()
   int active() const;
+  void connect(int slot, int source, int target, float amount);        // from any thread; amount 0: not at all
+  std::atomic<uint64_t> touched{0};     // settings that MIDI changed, a bit for each
   int polyphony = 16;
   Queue<1024> from_midi, from_screen;
+
+  // What the newest voice does, for the screen.
+  struct Live {
+    std::atomic<int> stage[2];
+    std::atomic<float> env[2], phase[2], lfo[2], now[TARGET_COUNT], hz;
+  } live{};
+  static constexpr int HEARD = 8192;
+  std::atomic<float> heard[HEARD];      // the latest sound, left and right together, as a ring
+  std::atomic<unsigned> heard_at{0};
 
  private:
   struct alignas(64) Buffer { f4 left[MAX_PERIOD / 4], right[MAX_PERIOD / 4]; };
@@ -80,6 +92,9 @@ class Synth {
   void helper();
 
   std::atomic<float> params[PARAM_COUNT];
+  std::atomic<uint64_t> slots[SLOTS];
+  float smooth[TARGET_COUNT], macro[4];
+  bool fresh = true;
   Voice voices[VOICES];
   Now *now;
   std::vector<Buffer> buffers;
@@ -90,6 +105,7 @@ class Synth {
   std::atomic<bool> quit{false};
   sem_t wake, done;
   unsigned clock = 0;
-  float bend = 0, last_pitch = -1, lfo1 = 0, lfo2 = 0, level = -1;
+  float bend = 0, last_pitch = -1, level = -1;
+  struct { float phase; uint32_t turn; } lfo[2] = {};
   bool pedal = false;
 };
