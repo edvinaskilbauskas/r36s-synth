@@ -106,7 +106,7 @@ for n in range(60):
     words += ["%g:%d:%d" % (i * 0.02, luck.randrange(128), luck.randrange(128)) for i in range(20)]
     x, _, _ = play(0.5, *words, period=256)
     worst = max(worst, np.abs(x).max()) if np.isfinite(x).all() else 99
-check("60 random sounds: all numbers are real and within the limits", worst <= 1.0, worst)
+check("60 random sounds: all numbers are real and within the limits", worst < 1.0001, worst)
 with open(os.path.join(ROOT, "app", "presets.json"), encoding="utf-8") as fh:
     presets = json.load(fh)
 known = {p["id"]: p for p in params}

@@ -213,11 +213,11 @@ int main(int argc, char **argv) {
 
   // Threads take over what their maker may do, so: real time first, then the threads.
   rlimit all{RLIM_INFINITY, RLIM_INFINITY};
-  setrlimit(RLIMIT_MEMLOCK, &all);
+  const bool lock = setrlimit(RLIMIT_MEMLOCK, &all) == 0;      // without that, locking would make the threads below fail
   bool fast = realtime(70);
   if (!give_up_root()) { printf("error cannot give up root\n"); return 1; }
   make_waves();
-  mlockall(MCL_CURRENT | MCL_FUTURE);
+  if (lock) mlockall(MCL_CURRENT | MCL_FUTURE);
   flush_denormals();
   if (measure) { bench(helpers, period); return 0; }
 
