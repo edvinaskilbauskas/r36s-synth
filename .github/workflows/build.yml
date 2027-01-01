@@ -1,0 +1,99 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}      # never in the middle of a release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck install.sh engine/build.sh scripts/*.sh tests/test_install.sh "app/R36S Synth.sh"
+      - run: engine/build.sh
+      - run: scripts/package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engine
+          path: app/engine-*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    name: test (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]       # the second has the console's CPU type
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: engine
+          path: app
+      - run: chmod +x app/engine-*
+      - run: sudo apt-get update -q && sudo apt-get install -qy libsdl2-2.0-0 libsdl2-ttf-2.0-0 python3-numpy
+      - run: make -k test PATH="/usr/bin:$PATH"     # the Python that has numpy
+
+  install:
+    name: installer (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest }
+          - { os: macos-latest }
+          - { os: windows-latest, shell: powershell }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: dist
+      - run: tests/test_install.sh dist/r36s-synth.zip ${{ matrix.shell }}
+
+  release:                              # a new number in VERSION on main, once everything passed
+    needs: [build, test, install]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: dist
+      - name: Publish if this version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(cat VERSION)"
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]; then
+            echo "$tag is published already"
+          else
+            scripts/release.sh
+          fi

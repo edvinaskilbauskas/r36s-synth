@@ -1,0 +1,11 @@
+/build/
+/dist/
+/app/engine-*
+/app/VERSION
+/app/settings.json
+/app/my-presets.json
+/app/log.txt
+/app/.update/
+/app/.previous/
+__pycache__/
+*.tmp
