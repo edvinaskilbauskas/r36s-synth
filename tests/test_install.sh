@@ -70,6 +70,7 @@ S
   export ROMS="$CARD"
   PATH="$WORK/bin:$PATH" bash "$ROOT/install.sh" --ssh console --zip "$ZIP" --yes
   check "installed over SSH" cmp "$ROOT/VERSION" "$APP/VERSION"
+  check "the download does not stay on the console" gone /tmp/r36s-synth.zip
   # shellcheck disable=SC2016     # $0 is for the inner shell
   check "the script works from a pipe too" env PATH="$WORK/bin:$PATH" bash -c 'bash -s -- --ssh ark@console --uninstall --yes < "$0"' "$ROOT/install.sh"
   check "removed over SSH" gone "$APP"

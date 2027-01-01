@@ -125,7 +125,7 @@ install() {
 }
 
 over_ssh() {        # runs these same functions on the console
-  local socket="$WORK/ssh" more="--yes" there=""
+  local socket="$WORK/ssh" more="--yes" there="" worked=1
   command -v ssh > /dev/null || die "ssh is missing"
   if [ "$REMOVE" = 1 ]; then
     ask "Remove the synth, with your own presets, from $HOST?" || { say "Nothing changed."; exit 0; }
@@ -149,7 +149,9 @@ over_ssh() {        # runs these same functions on the console
     say "set -euo pipefail; WORK=''; REPO='$REPO'"
     declare -f
     say "main $more"
-  } | ssh -o ControlPath="$socket" "$HOST" bash || die "it did not work on the console, see above"
+  } | ssh -o ControlPath="$socket" "$HOST" bash || worked=0
+  if [ -n "$there" ]; then ssh -o ControlPath="$socket" "$HOST" "rm -f /tmp/r36s-synth.zip" < /dev/null || true; fi
+  [ "$worked" = 1 ] || die "it did not work on the console, see above"
   ssh -o ControlPath="$socket" -O exit "$HOST" 2> /dev/null || true
 }
 
